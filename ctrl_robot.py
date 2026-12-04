@@ -67,7 +67,8 @@ def main(arguments=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--longueur", type=float, default=2.0, help="Premier côté en mètres.")
     p.add_argument("--largeur", type=float, default=1.2, help="Deuxième côté, à gauche, en mètres.")
-    p.add_argument("--tolerance", type=float, default=0.15, help="Tolérance GPS en mètres et rayon d'arrivée final (0.15).")
+    p.add_argument("--tolerance", type=float, default=0.15,
+                   help="Tolérance GPS en mètres (0.15). Le rayon final est plafonné au tiers du plus petit côté.")
     p.add_argument("--port-gps", default="/dev/ttyACM0")
     p.add_argument("--qualite-min", type=int, default=50, help="Qualité Qorvo minimale sur 100.")
     p.add_argument("--age-gps", type=float, default=1.0, help="Âge maximal d'une position en secondes.")

@@ -17,15 +17,14 @@ class NavigationRectangle:
     def __init__(self, robot, longueur=2.0, largeur=1.2, tolerance=0.15, age_gps=1.0):
         if not all(math.isfinite(v) and v > 0 for v in (longueur, largeur, tolerance)):
             raise ValueError("Les dimensions et la tolérance doivent être positives et finies.")
-        self.amorce = min(0.75, longueur / 2)
-        if self.amorce < max(0.35, 3 * tolerance) or largeur < 4 * tolerance:
-            raise ValueError("Rectangle trop petit pour mesurer le cap et distinguer ses coins.")
+        self.amorce = min(0.75, 0.75 * longueur, max(0.35, longueur / 2))
         if not math.isfinite(age_gps) or age_gps <= 0:
             raise ValueError("L'âge maximal d'une mesure GPS doit être positif et fini.")
         self.robot = robot
         self.longueur = longueur
         self.largeur = largeur
-        self.tolerance = tolerance
+        self._tolerance_radio = tolerance
+        self.tolerance = min(tolerance, min(longueur, largeur) / 3)
         self.age_gps = age_gps
         self.etat = "DÉPART"
         self.attente = ""
@@ -35,7 +34,6 @@ class NavigationRectangle:
         self._points = deque(maxlen=3)
         self._fixes_repos = deque(maxlen=5)
         self._dernier_fix_repos = -math.inf
-        self._dispersion = 0.0
         self._intervalles_gps = deque(maxlen=5)
         self._duree_amorce = 0.0
         self._dernier_fix = -math.inf
@@ -69,17 +67,29 @@ class NavigationRectangle:
         self.robot.arreter()
 
     def _position_au_repos(self, nouveau, point):
-        if self._temps_etat < 0.25 or not nouveau or self._dernier_fix - self._dernier_fix_repos < 0.24:
+        coin = self.etat == "CONFIRMATION DU COIN"
+        repos_min, intervalle_min = (0.16, 0.08) if coin else (0.25, 0.24)
+        if not nouveau or self._dernier_fix - self._dernier_fix_repos < intervalle_min:
+            return None
+        age_fix = self._precedent - self._dernier_fix
+        if self._temps_etat - age_fix < repos_min:
             return None
         self._dernier_fix_repos = self._dernier_fix
         self._fixes_repos.append(point)
-        if len(self._fixes_repos) == self._fixes_repos.maxlen:
+        if coin and len(self._fixes_repos) >= 2:
+            a, b = self._fixes_repos[-2], self._fixes_repos[-1]
+            if math.dist(a, b) <= self.tolerance:
+                centre = position_mediane((a, b))
+                arrive = self._coin_atteint(*self._position_sur_cote(centre))
+                if all(self._coin_atteint(*self._position_sur_cote(p)) == arrive for p in (a, b)):
+                    return centre
+        if len(self._fixes_repos) >= (3 if coin else self._fixes_repos.maxlen):
             centre = position_mediane(self._fixes_repos)
-            self._dispersion = median(math.dist(centre, p) for p in self._fixes_repos)
-            if self._dispersion <= 1.5 * self.tolerance:
+            dispersion = median(math.dist(centre, p) for p in self._fixes_repos)
+            if dispersion <= 1.5 * self._tolerance_radio:
                 return centre
             if not self.attente and self._temps_etat > max(7, 8 * median(self._intervalles_gps)):
-                raise RuntimeError(f"Position GPS trop dispersée à l'arrêt ({self._dispersion:.2f} m).")
+                raise RuntimeError(f"Position GPS trop dispersée à l'arrêt ({dispersion:.2f} m).")
         return None
 
     def _definir_rectangle(self, point, cap):
@@ -123,11 +133,12 @@ class NavigationRectangle:
     def _rayon_coin(self):
         if self.cote == 3:
             return self.tolerance
-        return min(2 * self.tolerance, min(self.longueur, self.largeur) / 4)
+        return min(2 * self.tolerance, min(self.longueur, self.largeur) / 3)
 
     def _coin_atteint(self, restant, lateral):
-        avance_manquante = min(self.tolerance, max(self.tolerance / 3, self._dispersion))
-        return restant <= avance_manquante and math.hypot(restant, lateral) <= self._rayon_coin()
+        longueur_cote = self.largeur if self.cote % 2 else self.longueur
+        avance_manquante = self.tolerance if self.cote == 3 else 2 * self.tolerance / 3
+        return restant <= min(avance_manquante, 0.10 * longueur_cote) and math.hypot(restant, lateral) <= self._rayon_coin()
 
     def _approcher_coin(self, repos, cap, restant, lateral):
         cible = self.sommets[(self.cote + 1) % 4]
