@@ -17,22 +17,25 @@ class NavigationRectangle:
     def __init__(self, robot, longueur=2.0, largeur=1.2, tolerance=0.15, age_gps=1.0):
         if not all(math.isfinite(v) and v > 0 for v in (longueur, largeur, tolerance)):
             raise ValueError("Les dimensions et la tolérance doivent être positives et finies.")
-        self.amorce = min(0.75, longueur / 2)
-        if self.amorce < max(0.35, 3 * tolerance) or largeur < 4 * tolerance:
-            raise ValueError("Rectangle trop petit pour mesurer le cap et distinguer ses coins.")
+        self.amorce = min(0.75, 0.75 * longueur, max(0.35, longueur / 2))
         if not math.isfinite(age_gps) or age_gps <= 0:
             raise ValueError("L'âge maximal d'une mesure GPS doit être positif et fini.")
         self.robot = robot
         self.longueur = longueur
         self.largeur = largeur
-        self.tolerance = tolerance
+        self._tolerance_radio = tolerance
+        self.tolerance = min(tolerance, min(longueur, largeur) / 3)
         self.age_gps = age_gps
         self.etat = "DÉPART"
         self.attente = ""
         self.sommets = ()
+        self.coins_mesures = []
         self.cote = 0
         self._points = deque(maxlen=3)
-        self._fixes_repos = deque(maxlen=3)
+        self._fixes_repos = deque(maxlen=5)
+        self._dernier_fix_repos = -math.inf
+        self._intervalles_gps = deque(maxlen=5)
+        self._duree_amorce = 0.0
         self._dernier_fix = -math.inf
         self._precedent = None
         self._libre_depuis = None
@@ -45,6 +48,7 @@ class NavigationRectangle:
         self._vitesse_pivot = 180.0
         self._repos_fin = 0.0
         self._stable_depuis = None
+        self._apres_rotation = "AVANCE"
 
     @property
     def termine(self):
@@ -55,18 +59,37 @@ class NavigationRectangle:
         self._temps_etat = 0.0
         self._repere_avance = None
         self._fixes_repos.clear()
+        self._dernier_fix_repos = -math.inf
+        self._reference_vitesse = None
+        self._fin_approche = None
         self._impulsion_fin = self._stable_depuis = None
         self._repos_fin = 0.0
         self.robot.arreter()
 
     def _position_au_repos(self, nouveau, point):
-        if self._temps_etat < 0.25 or not nouveau:
+        coin = self.etat == "CONFIRMATION DU COIN"
+        repos_min, intervalle_min = (0.16, 0.08) if coin else (0.25, 0.24)
+        if not nouveau or self._dernier_fix - self._dernier_fix_repos < intervalle_min:
             return None
+        age_fix = self._precedent - self._dernier_fix
+        if self._temps_etat - age_fix < repos_min:
+            return None
+        self._dernier_fix_repos = self._dernier_fix
         self._fixes_repos.append(point)
-        if len(self._fixes_repos) == 3:
+        if coin and len(self._fixes_repos) >= 2:
+            a, b = self._fixes_repos[-2], self._fixes_repos[-1]
+            if math.dist(a, b) <= self.tolerance:
+                centre = position_mediane((a, b))
+                arrive = self._coin_atteint(*self._position_sur_cote(centre))
+                if all(self._coin_atteint(*self._position_sur_cote(p)) == arrive for p in (a, b)):
+                    return centre
+        if len(self._fixes_repos) >= (3 if coin else self._fixes_repos.maxlen):
             centre = position_mediane(self._fixes_repos)
-            if all(math.dist(centre, p) <= self.tolerance for p in self._fixes_repos):
+            dispersion = median(math.dist(centre, p) for p in self._fixes_repos)
+            if dispersion <= 1.5 * self._tolerance_radio:
                 return centre
+            if not self.attente and self._temps_etat > max(7, 8 * median(self._intervalles_gps)):
+                raise RuntimeError(f"Position GPS trop dispersée à l'arrêt ({dispersion:.2f} m).")
         return None
 
     def _definir_rectangle(self, point, cap):
@@ -84,6 +107,8 @@ class NavigationRectangle:
         p3 = x - self.largeur * uy, y + self.largeur * ux
         p2 = p1[0] - self.largeur * uy, p1[1] + self.largeur * ux
         self.sommets = (self.depart, p1, p2, p3)
+        self.coins_mesures = [self.depart]
+        self._vitesse_avance = distance / max(0.01, self._duree_amorce)
         self._orienter()
 
     def _position_sur_cote(self, point):
@@ -94,12 +119,44 @@ class NavigationRectangle:
         dx, dy = point[0] - debut[0], point[1] - debut[1]
         return longueur - (dx * ux + dy * uy), ux * dy - uy * dx
 
-    def _orienter(self):
+    def _cap_du_cote(self):
         debut = self.sommets[self.cote]
         fin = self.sommets[(self.cote + 1) % 4]
         direction = math.degrees(math.atan2(fin[1] - debut[1], fin[0] - debut[0]))
-        self.cap_cible = (direction - self._radio_moins_imu) % 360.0
+        return (direction - self._radio_moins_imu) % 360.0
+
+    def _orienter(self):
+        self.cap_cible = self._cap_du_cote()
+        self._apres_rotation = "AVANCE"
         self._changer_etat("ROTATION")
+
+    def _rayon_coin(self):
+        if self.cote == 3:
+            return self.tolerance
+        return min(2 * self.tolerance, min(self.longueur, self.largeur) / 3)
+
+    def _coin_atteint(self, restant, lateral):
+        longueur_cote = self.largeur if self.cote % 2 else self.longueur
+        avance_manquante = self.tolerance if self.cote == 3 else 2 * self.tolerance / 3
+        return restant <= min(avance_manquante, 0.10 * longueur_cote) and math.hypot(restant, lateral) <= self._rayon_coin()
+
+    def _approcher_coin(self, repos, cap, restant, lateral):
+        cible = self.sommets[(self.cote + 1) % 4]
+        cap_cote = self._cap_du_cote()
+        distance = math.hypot(restant, lateral)
+        seuil_reprise = 2 * self.tolerance + self._vitesse_avance * (2 * median(self._intervalles_gps) + 0.18)
+        if restant > seuil_reprise:
+            self._orienter()
+            return
+        if restant > 0 and abs(lateral) <= self._rayon_coin() * 0.9:
+            self.cap_cible = cap_cote
+            distance = restant
+        else:
+            direction = math.degrees(math.atan2(cible[1] - repos[1], cible[0] - repos[0]))
+            self.cap_cible = (direction - self._radio_moins_imu) % 360
+        self._duree_approche = max(0.06, min(0.35, 0.75 * distance / self._vitesse_avance))
+        self._apres_rotation = "APPROCHE DU COIN"
+        self._changer_etat("ROTATION" if abs(ecart_cap(self.cap_cible, cap)) > 8 else self._apres_rotation)
 
     def _rotation(self, maintenant, cap):
         erreur = ecart_cap(self.cap_cible, cap)
@@ -124,7 +181,7 @@ class NavigationRectangle:
             if self._stable_depuis is None:
                 self._stable_depuis = maintenant
             if maintenant - self._stable_depuis >= 0.20:
-                self._changer_etat("AVANCE")
+                self._changer_etat(self._apres_rotation)
             return
         self._stable_depuis = None
         self._cap_impulsion = cap
@@ -144,6 +201,20 @@ class NavigationRectangle:
             raise RuntimeError("Avance commandée, mais le GPS ne mesure pas de déplacement de 10 cm en 6 s.")
         self.robot.avancer_corrige(max(-0.05, min(0.05, erreur * 0.004)))
 
+    def _distance_freinage(self, maintenant, nouveau, restant):
+        if nouveau:
+            if self._reference_vitesse is None:
+                self._reference_vitesse = self._dernier_fix, restant
+            instant, restant_avant = self._reference_vitesse
+            duree = self._dernier_fix - instant
+            if duree >= 0.8:
+                vitesse = (restant_avant - restant) / duree
+                if 0.4 * self._vitesse_avance <= vitesse <= 2.5 * self._vitesse_avance:
+                    self._vitesse_avance = 0.6 * self._vitesse_avance + 0.4 * vitesse
+                self._reference_vitesse = self._dernier_fix, restant
+        delai = median(self._intervalles_gps) + (maintenant - self._dernier_fix) + 0.18
+        return self.tolerance + self._vitesse_avance * delai
+
     def _etape(self, maintenant, nouveau, point, filtre, cap):
         if self.etat == "DÉPART":
             depart = self._position_au_repos(nouveau, point)
@@ -155,6 +226,7 @@ class NavigationRectangle:
             if abs(erreur) > 20:
                 raise RuntimeError("Le robot a dévié pendant la mesure de son cap initial.")
             if math.dist(self.depart, filtre) >= self.amorce:
+                self._duree_amorce += self._temps_etat
                 self._changer_etat("MESURE DU CAP")
             else:
                 self._avancer(erreur, filtre)
@@ -165,11 +237,9 @@ class NavigationRectangle:
         elif self.etat == "ROTATION":
             self._rotation(maintenant, cap)
         elif self.etat == "AVANCE":
-            cible = self.sommets[(self.cote + 1) % 4]
             restant, lateral = self._position_sur_cote(filtre)
-            approche = nouveau and (math.dist(point, cible) <= self.tolerance
-                                    or self._position_sur_cote(point)[0] <= 0)
-            if approche or math.dist(filtre, cible) <= self.tolerance or restant <= 0:
+            freinage = self._distance_freinage(maintenant, nouveau, restant)
+            if restant <= freinage or (nouveau and self._position_sur_cote(point)[0] <= 0):
                 self._changer_etat("CONFIRMATION DU COIN")
             else:
                 correction = math.degrees(math.atan2(-lateral, max(0.45, 3 * self.tolerance)))
@@ -179,16 +249,22 @@ class NavigationRectangle:
                     self._orienter()
                 else:
                     self._avancer(erreur, filtre)
+        elif self.etat == "APPROCHE DU COIN":
+            if self._fin_approche is None:
+                self._fin_approche = maintenant + self._duree_approche
+            if maintenant >= self._fin_approche:
+                self._changer_etat("CONFIRMATION DU COIN")
+            else:
+                self._avancer(ecart_cap(self.cap_cible, cap), filtre)
         elif self.etat == "CONFIRMATION DU COIN":
             repos = self._position_au_repos(nouveau, point)
             if repos is None:
                 return
-            if math.dist(repos, self.sommets[(self.cote + 1) % 4]) > self.tolerance:
-                restant, _ = self._position_sur_cote(repos)
-                if restant <= 0:
-                    raise RuntimeError(f"Coin {self.cote + 1} dépassé hors tolérance. Position GPS à l'arrêt : {repos}.")
-                self._changer_etat("AVANCE")
+            restant, lateral = self._position_sur_cote(repos)
+            if not self._coin_atteint(restant, lateral):
+                self._approcher_coin(repos, cap, restant, lateral)
                 return
+            self.coins_mesures.append(repos)
             self.cote += 1
             self._temps_cote = 0.0
             if self.cote == 4:
@@ -206,6 +282,9 @@ class NavigationRectangle:
                         and mesure[0] >= self._dernier_fix)
         nouveau = radio_valide and mesure[0] > self._dernier_fix
         if nouveau:
+            intervalle = mesure[0] - self._dernier_fix
+            if math.isfinite(intervalle):
+                self._intervalles_gps.append(min(intervalle, self.age_gps))
             self._dernier_fix, x, y = mesure
             self._points.append((x, y))
         if not radio_valide:
@@ -219,6 +298,7 @@ class NavigationRectangle:
             self.attente = ""
         if self.attente:
             self.robot.arreter()
+            self._reference_vitesse = None
             cap_valide = cap is not None and math.isfinite(cap)
             if voie_libre is False or not radio_valide or not cap_valide:
                 self._libre_depuis = None
