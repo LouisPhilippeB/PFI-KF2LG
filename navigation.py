@@ -1,4 +1,4 @@
-"""Parcours rectangulaire en mètres dans le repère horizontal du tag Qorvo."""
+"""Trajectoires en mètres dans le repère horizontal du tag Qorvo."""
 
 import math
 from collections import deque
@@ -13,18 +13,15 @@ def position_mediane(points):
     return median(p[0] for p in points), median(p[1] for p in points)
 
 
-class NavigationRectangle:
-    def __init__(self, robot, longueur=2.0, largeur=1.2, tolerance=0.15, age_gps=1.0):
-        if not all(math.isfinite(v) and v > 0 for v in (longueur, largeur, tolerance)):
-            raise ValueError("Les dimensions et la tolérance doivent être positives et finies.")
-        self.amorce = min(0.75, 0.75 * longueur, max(0.35, longueur / 2))
+class Navigation:
+    def __init__(self, robot, tolerance, age_gps):
+        if not math.isfinite(tolerance) or tolerance <= 0:
+            raise ValueError("La tolérance doit être positive et finie.")
         if not math.isfinite(age_gps) or age_gps <= 0:
             raise ValueError("L'âge maximal d'une mesure GPS doit être positif et fini.")
         self.robot = robot
-        self.longueur = longueur
-        self.largeur = largeur
         self._tolerance_radio = tolerance
-        self.tolerance = min(tolerance, min(longueur, largeur) / 3)
+        self.tolerance = tolerance
         self.age_gps = age_gps
         self.etat = "DÉPART"
         self.attente = ""
@@ -92,36 +89,17 @@ class NavigationRectangle:
                 raise RuntimeError(f"Position GPS trop dispersée à l'arrêt ({dispersion:.2f} m).")
         return None
 
-    def _definir_rectangle(self, point, cap):
-        dx, dy = point[0] - self.depart[0], point[1] - self.depart[1]
-        distance = math.hypot(dx, dy)
-        if distance < 0.85 * self.amorce:
-            self._changer_etat("AMORÇAGE")
-            return
-        ux, uy = dx / distance, dy / distance
-        cap_radio = math.degrees(math.atan2(dy, dx))
-        cap_moyen_imu = self.cap_depart + ecart_cap(cap, self.cap_depart) / 2
-        self._radio_moins_imu = cap_radio - cap_moyen_imu
-        x, y = self.depart
-        p1 = x + self.longueur * ux, y + self.longueur * uy
-        p3 = x - self.largeur * uy, y + self.largeur * ux
-        p2 = p1[0] - self.largeur * uy, p1[1] + self.largeur * ux
-        self.sommets = (self.depart, p1, p2, p3)
-        self.coins_mesures = [self.depart]
-        self._vitesse_avance = distance / max(0.01, self._duree_amorce)
-        self._orienter()
-
     def _position_sur_cote(self, point):
-        debut = self.sommets[self.cote]
-        fin = self.sommets[(self.cote + 1) % 4]
+        debut, fin = self.debut_segment, self.cibles[self.cote]
         longueur = math.dist(debut, fin)
+        if longueur == 0:
+            return 0.0, math.dist(point, fin)
         ux, uy = (fin[0] - debut[0]) / longueur, (fin[1] - debut[1]) / longueur
         dx, dy = point[0] - debut[0], point[1] - debut[1]
         return longueur - (dx * ux + dy * uy), ux * dy - uy * dx
 
     def _cap_du_cote(self):
-        debut = self.sommets[self.cote]
-        fin = self.sommets[(self.cote + 1) % 4]
+        debut, fin = self.debut_segment, self.cibles[self.cote]
         direction = math.degrees(math.atan2(fin[1] - debut[1], fin[0] - debut[0]))
         return (direction - self._radio_moins_imu) % 360.0
 
@@ -130,18 +108,11 @@ class NavigationRectangle:
         self._apres_rotation = "AVANCE"
         self._changer_etat("ROTATION")
 
-    def _rayon_coin(self):
-        if self.cote == 3:
-            return self.tolerance
-        return min(2 * self.tolerance, min(self.longueur, self.largeur) / 3)
-
-    def _coin_atteint(self, restant, lateral):
-        longueur_cote = self.largeur if self.cote % 2 else self.longueur
-        avance_manquante = self.tolerance if self.cote == 3 else 2 * self.tolerance / 3
-        return restant <= min(avance_manquante, 0.10 * longueur_cote) and math.hypot(restant, lateral) <= self._rayon_coin()
+    def _commencer_segment(self):
+        self._orienter()
 
     def _approcher_coin(self, repos, cap, restant, lateral):
-        cible = self.sommets[(self.cote + 1) % 4]
+        cible = self.cibles[self.cote]
         cap_cote = self._cap_du_cote()
         distance = math.hypot(restant, lateral)
         seuil_reprise = 2 * self.tolerance + self._vitesse_avance * (2 * median(self._intervalles_gps) + 0.18)
@@ -220,20 +191,7 @@ class NavigationRectangle:
             depart = self._position_au_repos(nouveau, point)
             if depart is not None:
                 self.depart, self.cap_depart = depart, cap
-                self._changer_etat("AMORÇAGE")
-        elif self.etat == "AMORÇAGE":
-            erreur = ecart_cap(self.cap_depart, cap)
-            if abs(erreur) > 20:
-                raise RuntimeError("Le robot a dévié pendant la mesure de son cap initial.")
-            if math.dist(self.depart, filtre) >= self.amorce:
-                self._duree_amorce += self._temps_etat
-                self._changer_etat("MESURE DU CAP")
-            else:
-                self._avancer(erreur, filtre)
-        elif self.etat == "MESURE DU CAP":
-            repos = self._position_au_repos(nouveau, point)
-            if repos is not None:
-                self._definir_rectangle(repos, cap)
+                self._demarrer_trajet()
         elif self.etat == "ROTATION":
             self._rotation(maintenant, cap)
         elif self.etat == "AVANCE":
@@ -267,10 +225,10 @@ class NavigationRectangle:
             self.coins_mesures.append(repos)
             self.cote += 1
             self._temps_cote = 0.0
-            if self.cote == 4:
+            if self.cote == len(self.cibles):
                 self._changer_etat("TERMINÉ")
             else:
-                self._orienter()
+                self._commencer_segment()
 
     def actualiser(self, maintenant, mesure, cap, voie_libre):
         if self.termine:
@@ -325,8 +283,7 @@ class NavigationRectangle:
 
         self._temps_cote += dt
         self._temps_etat += dt
-        longueur_cote = self.largeur if self.cote % 2 else self.longueur
-        if (self._temps_cote > 25 + longueur_cote / 0.04
+        if (self._temps_cote > 25 + self.longueur_segment / 0.04
                 or (self.etat == "ROTATION" and self._temps_etat > 20)):
             self.robot.arreter()
             raise RuntimeError(f"Le robot ne termine pas l’étape « {self.etat} » du côté {self.cote + 1}.")
@@ -335,3 +292,112 @@ class NavigationRectangle:
         except Exception:
             self.robot.arreter()
             raise
+
+
+class NavigationRectangle(Navigation):
+    def __init__(self, robot, longueur=2.0, largeur=1.2, tolerance=0.15, age_gps=1.0):
+        super().__init__(robot, tolerance, age_gps)
+        if not all(math.isfinite(v) and v > 0 for v in (longueur, largeur)):
+            raise ValueError("Les dimensions doivent être positives et finies.")
+        self.longueur, self.largeur = longueur, largeur
+        self.amorce = min(0.75, 0.75 * longueur, max(0.35, longueur / 2))
+        self.tolerance = min(tolerance, min(longueur, largeur) / 3)
+
+    @property
+    def cibles(self):
+        return self.sommets[1:] + self.sommets[:1]
+
+    @property
+    def debut_segment(self):
+        return self.sommets[self.cote]
+
+    @property
+    def longueur_segment(self):
+        return self.largeur if self.cote % 2 else self.longueur
+
+    def _demarrer_trajet(self):
+        self._changer_etat("AMORÇAGE")
+
+    def _etape(self, maintenant, nouveau, point, filtre, cap):
+        if self.etat == "AMORÇAGE":
+            erreur = ecart_cap(self.cap_depart, cap)
+            if abs(erreur) > 20:
+                raise RuntimeError("Le robot a dévié pendant la mesure de son cap initial.")
+            if math.dist(self.depart, filtre) >= self.amorce:
+                self._duree_amorce += self._temps_etat
+                self._changer_etat("MESURE DU CAP")
+            else:
+                self._avancer(erreur, filtre)
+        elif self.etat == "MESURE DU CAP":
+            repos = self._position_au_repos(nouveau, point)
+            if repos is not None:
+                self._definir_rectangle(repos, cap)
+        else:
+            super()._etape(maintenant, nouveau, point, filtre, cap)
+
+    def _definir_rectangle(self, point, cap):
+        dx, dy = point[0] - self.depart[0], point[1] - self.depart[1]
+        distance = math.hypot(dx, dy)
+        if distance < 0.85 * self.amorce:
+            self._changer_etat("AMORÇAGE")
+            return
+        ux, uy = dx / distance, dy / distance
+        cap_radio = math.degrees(math.atan2(dy, dx))
+        cap_moyen_imu = self.cap_depart + ecart_cap(cap, self.cap_depart) / 2
+        self._radio_moins_imu = cap_radio - cap_moyen_imu
+        x, y = self.depart
+        p1 = x + self.longueur * ux, y + self.longueur * uy
+        p3 = x - self.largeur * uy, y + self.largeur * ux
+        p2 = p1[0] - self.largeur * uy, p1[1] + self.largeur * ux
+        self.sommets = (self.depart, p1, p2, p3)
+        self.coins_mesures = [self.depart]
+        self._vitesse_avance = distance / max(0.01, self._duree_amorce)
+        self._orienter()
+
+    def _rayon_coin(self):
+        if self.cote == 3:
+            return self.tolerance
+        return min(2 * self.tolerance, min(self.longueur, self.largeur) / 3)
+
+    def _coin_atteint(self, restant, lateral):
+        avance_manquante = self.tolerance if self.cote == 3 else 2 * self.tolerance / 3
+        return (restant <= min(avance_manquante, 0.10 * self.longueur_segment)
+                and math.hypot(restant, lateral) <= self._rayon_coin())
+
+
+class NavigationParcours(Navigation):
+    def __init__(self, robot, points, tolerance=0.15, age_gps=1.0):
+        super().__init__(robot, tolerance, age_gps)
+        if not isinstance(points, (tuple, list)) or len(points) != 4:
+            raise ValueError("PARCOURS doit contenir quatre positions (x, y) dans param.py.")
+        for numero, point in enumerate(points, 1):
+            if (not isinstance(point, (tuple, list)) or len(point) != 2
+                    or not all(type(v) in (int, float) and math.isfinite(v) for v in point)):
+                raise ValueError(f"Point {numero} de PARCOURS invalide. Indiquer deux coordonnées finies en mètres.")
+        self.cibles = tuple(tuple(p) for p in points)
+        self._radio_moins_imu = 0.0
+        self._vitesse_avance = 0.40
+
+    @property
+    def debut_segment(self):
+        return self.coins_mesures[-1]
+
+    @property
+    def longueur_segment(self):
+        return math.dist(self.debut_segment, self.cibles[self.cote]) if self.coins_mesures else 0.0
+
+    def _demarrer_trajet(self):
+        self.coins_mesures = [self.depart]
+        self._commencer_segment()
+
+    def _commencer_segment(self):
+        if self.longueur_segment <= self.tolerance:
+            self._changer_etat("CONFIRMATION DU COIN")
+        else:
+            self._orienter()
+
+    def _rayon_coin(self):
+        return self.tolerance
+
+    def _coin_atteint(self, restant, lateral):
+        return math.hypot(restant, lateral) <= self.tolerance

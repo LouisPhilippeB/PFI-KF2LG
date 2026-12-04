@@ -10,6 +10,7 @@ from capteur_lidar import Lidar
 from moteur import Moteur
 import param
 from robot import Robot
+from repere import champ_au_repos, preparer_magnetometre
 
 
 PERIODE_IMU = 0.01
@@ -94,7 +95,7 @@ def _acquerir_lidar(canal, fin, port, modele, avant, profondeur, largeur):
 class Capteurs:
 
     def __init__(self, port_lidar="/dev/ttyUSB0", modele_lidar="x4", avant_lidar=180.0,
-                 distance_obstacle=0.50, sens_gyro=1, largeur_robot=0.24):
+                 distance_obstacle=0.50, sens_gyro=1, largeur_robot=0.24, repere=None):
         modele = modele_lidar.lower()
         if not port_lidar or modele not in Lidar.MODELES:
             raise ValueError("Préciser le port série et le modèle de lidar (x2 ou x4).")
@@ -104,6 +105,7 @@ class Capteurs:
             raise ValueError("La profondeur de détection et la largeur doivent être positives.")
         self._options_lidar = (port_lidar, modele, math.radians(avant_lidar), distance_obstacle, largeur_robot)
         self._sens_gyro = sens_gyro
+        self._repere = repere
         self._fin = threading.Event()
         self._verrou = threading.Lock()
         self._cap = self._instant_cap = None
@@ -140,18 +142,23 @@ class Capteurs:
                 capteur.set_gyro_sample_rate(200)
                 capteur.set_gyro_full_scale(500)
                 capteur.set_gyro_low_pass(enabled=True, mode=4)
-                self._integrer_lacet(capteur)
+                cap_initial = 0.0
+                if self._repere is not None:
+                    preparer_magnetometre(capteur)
+                    cap_initial = self._repere.cap(champ_au_repos(capteur))
+                self._integrer_lacet(capteur, cap_initial)
         except Exception as erreur:
             with self._verrou:
                 self._cap = None
                 self._erreur_imu = f"IMU : {erreur}"
 
-    def _integrer_lacet(self, capteur):
+    def _integrer_lacet(self, capteur, cap_initial):
         debut_repos = instant_precedent = None
         somme = 0.0
         nombre = 0
         biais = None
-        angle = vitesse_precedente = 0.0
+        angle = cap_initial
+        vitesse_precedente = 0.0
         while not self._fin.is_set():
             debut = time.monotonic()
             gx = float(capteur.read_accelerometer_gyro_data()[3])

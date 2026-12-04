@@ -1,4 +1,11 @@
-"""Puissances PWM et broches BCM du châssis de la PFI."""
+"""Parcours, puissances PWM et broches BCM du châssis de la PFI."""
+
+PARCOURS = [
+    (4.35, 6.45),
+    (5.12, 7.32),
+    (5.20, 5.35),
+    (3.20, 5.31),
+]
 
 VITESSE_MIN = 0.0
 VITESSE_MAX = 1.0
